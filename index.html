@@ -33,6 +33,7 @@ h1{font-size:30px;line-height:1.1;margin:0}
 #list button{width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;background:none;border:0;border-radius:8px;padding:0 8px;text-align:start}
 #list button:hover,#list .on{background:#1d3449}
 #list small{color:var(--sub);font-size:13px;margin-inline-start:8px}
+#list .spot small{display:block;margin:0}#list .spot button{padding-block:6px}#list .spot span::before{content:'◆ ';color:var(--hot)}
 #list b,#card b{font-variant-numeric:tabular-nums}
 .tools{position:absolute;display:flex;gap:8px;top:max(12px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right))}
 .zoom{flex-direction:column;top:auto;bottom:48px}
@@ -63,7 +64,7 @@ h1{font-size:30px;line-height:1.1;margin:0}
 <body>
 <main id="map">
  <canvas id="c" tabindex="0" role="img" aria-label="全国の積雪の地図。値は一覧でも読めます"></canvas>
- <div class="tools"><button id="iso" aria-pressed="true">等高線</button><button id="pts" aria-pressed="true">地点</button></div>
+ <div class="tools"><button id="spot" aria-pressed="true">雪見の駅</button><button id="iso" aria-pressed="true">等高線</button><button id="pts" aria-pressed="true">地点</button></div>
  <div class="tools zoom">
   <button id="loc" aria-label="現在地へ移動"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="5"/><path d="M10 1v4M10 15v4M1 10h4M15 10h4"/></svg></button>
   <button id="zin" aria-label="拡大">+</button><button id="zout" aria-label="縮小">−</button></div>

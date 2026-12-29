@@ -8,6 +8,11 @@ const STEPS = {                          // 等高線の値(cm)
   snow24hCm: [1, 3, 5, 10, 15, 20, 30, 50, 70, 100],
 };
 const RAMP = ['#1a436b', '#20578a', '#2b6ca9', '#3d83c2', '#5a9bd5', '#7bb3e3', '#9ccaee', '#bedef6', '#dfeffb', '#ffffff'];
+const SPOTS = [                          // 目印をつける駅
+  ['越後湯沢', 36.9358, 138.8092], ['高山', 36.1406, 137.2513], ['北濃', 35.9299, 136.8298], ['金沢', 36.5781, 136.6482],
+  ['関ヶ原', 35.3637, 136.4705], ['米原', 35.3147, 136.29], ['長浜', 35.3788, 136.2649], ['城崎温泉', 35.6238, 134.8134],
+].map(([name, lat, lon]) => ({ id: 'spot-' + name, spot: true, name: name + '駅', lat, lon }));
+const PIN = '#ffc24b';
 const LAND = '#1d2f40', INK = '#f2f7fb', DARK = '#0a1622';
 const RANGE_KM = 24;                     // 1地点の値が周囲に効く距離の目安
 const FONT = 'system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif';
@@ -17,7 +22,7 @@ const cv = $('c'), g = cv.getContext('2d');
 let W = 0, H = 0, dpr = 1;
 let view = null;                         // {x, y, k}: 画面 = 世界座標 * k + (x, y)
 let geo = null, data = null, metric = 'snowDepthCm', sel = null, me = null;
-let iso = null, showIso = true, showPts = true, queued = false;
+let iso = null, showIso = true, showPts = true, showSpots = true, queued = false;
 
 // ---- 投影: メルカトル(1度を1とする) ----
 const R = Math.PI / 180;
@@ -164,6 +169,16 @@ function draw() {
   g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineJoin = 'round';
   const halo = (s, a, b, ink, back) => { g.lineWidth = 3.5; g.strokeStyle = back; g.strokeText(s, a, b); g.fillStyle = ink; g.fillText(s, a, b); };
 
+  const pins = showSpots ? SPOTS.map(s => [s, px(s.lon) * k + x, py(s.lat) * k + y]) : [];
+  for (const [, a, b] of pins) boxes.push([a - 7, b - 7, 14, 14]);
+  g.font = `700 14px ${FONT}`;
+  const pinText = [];                    // 駅名は右、左、上、下の順に空いている所へ置く
+  for (const [s, a, b] of pins) {
+    const w = s.name.length * 14 + 6;
+    for (const [u, v] of [[a + 9, b - 9], [a - 9 - w, b - 9], [a - w / 2, b - 27], [a - w / 2, b + 9]])
+      if (free(u, v, w, 18)) { pinText.push([s.name, u + w / 2, v + 9]); break; }
+  }
+
   if (data && showPts) {
     const rad = Math.min(7, 2 + k / 40), named = k > 150, on = [];
     for (const s of data.stations) {      // 深い順に並んでいるので、浅い点から描く
@@ -200,6 +215,12 @@ function draw() {
       }
     }
   }
+  g.font = `700 14px ${FONT}`;
+  for (const [, a, b] of pins) {
+    g.beginPath(); g.moveTo(a, b - 8); g.lineTo(a + 8, b); g.lineTo(a, b + 8); g.lineTo(a - 8, b); g.closePath();
+    g.fillStyle = PIN; g.fill(); g.lineWidth = 1.6; g.strokeStyle = DARK; g.stroke();
+  }
+  for (const [t, a, b] of pinText) halo(t, a, b, PIN, DARK);
   for (const [p, col] of [[sel && [sel.lon, sel.lat], '#ffc24b'], [me, '#ff6b5e']]) if (p) {
     g.beginPath(); g.arc(px(p[0]) * k + x, py(p[1]) * k + y, 11, 0, 7); g.lineWidth = 3; g.strokeStyle = col; g.stroke();
   }
@@ -248,15 +269,27 @@ cv.addEventListener('keydown', e => {
   else if (e.key === '+' || e.key === ';') zoom(1.5); else if (e.key === '-') zoom(1 / 1.5);
 });
 function pick(a, b) {
-  if (!data || !showPts) return null;
   let best = null, d = 24;
-  for (const s of data.stations) { const h = Math.hypot(px(s.lon) * view.k + view.x - a, py(s.lat) * view.k + view.y - b); if (h < d) { d = h; best = s; } }
+  for (const s of [...showSpots ? SPOTS : [], ...data && showPts ? data.stations : []]) { const h = Math.hypot(px(s.lon) * view.k + view.x - a, py(s.lat) * view.k + view.y - b); if (h < d) { d = h; best = s; } }
   return best;
 }
 const text = v => v === null ? '欠測' : v + ' cm';
+function nearest(p) {                    // 値のある最寄りの観測点と距離(km)
+  let near = null, km = 1e9;
+  for (const s of data?.stations ?? []) {
+    if (val(s) === null) continue;
+    const h = 111.2 * Math.hypot((s.lon - p.lon) * Math.cos(p.lat * R), s.lat - p.lat);
+    if (h < km) { km = h; near = s; }
+  }
+  return near && { near, km, note: `最寄りの観測点 ${near.name}(${Math.max(1, Math.round(km))}km)` };
+}
 function card(s) {
   const c = $('card'); c.hidden = !s; if (!s) return;
   const b = document.createElement('b'), n = document.createElement('span'), m = document.createElement('span');
+  if (s.spot) {
+    const q = nearest(s); b.textContent = s.name; n.textContent = q ? q.note : ''; m.textContent = q ? $(metric === 'snowDepthCm' ? 'mD' : 'mS').textContent + ' ' + text(val(q.near)) : '';
+    return c.replaceChildren(b, n, m);
+  }
   b.textContent = text(val(s)); n.textContent = `${s.name}(${s.pref})`;
   const o = metric === 'snowDepthCm' ? 'snow24hCm' : 'snowDepthCm';
   m.textContent = s[o] == null ? '' : (o === 'snow24hCm' ? '24時間降雪量 ' : '積雪の深さ ') + s[o] + ' cm';
@@ -270,10 +303,12 @@ function legend() {
 }
 function list() {
   const q = $('q').value.trim(), f = document.createDocumentFragment();
-  for (const s of data?.stations ?? []) {
-    if (q && !(s.name + s.pref).includes(q)) continue;
+  for (const s of data ? [...SPOTS, ...data.stations] : []) {
+    if (q && !(s.name + (s.pref ?? '')).includes(q)) continue;
+    const at = s.spot && nearest(s);
     const li = document.createElement('li'), b = document.createElement('button'), n = document.createElement('span'), m = document.createElement('small'), v = document.createElement('b');
-    li.dataset.id = s.id; n.textContent = s.name; m.textContent = s.pref; n.append(m); v.textContent = text(val(s));
+    li.dataset.id = s.id; n.textContent = s.name; m.textContent = at ? at.note : s.pref ?? ''; n.append(m); v.textContent = at ? text(val(at.near)) : text(val(s));
+    if (s.spot) li.className = 'spot';
     b.append(n, v); b.classList.toggle('on', s.id === sel?.id);
     b.onclick = () => { open(false); go(s.lon, s.lat); choose(s); };
     li.append(b); f.append(li);
@@ -301,6 +336,7 @@ function setMetric(m) { metric = m; $('mD').setAttribute('aria-pressed', m === '
 $('mD').onclick = () => setMetric('snowDepthCm'); $('mS').onclick = () => setMetric('snow24hCm');
 $('iso').onclick = e => { showIso = !showIso; e.currentTarget.setAttribute('aria-pressed', showIso); redraw(); };
 $('pts').onclick = e => { showPts = !showPts; e.currentTarget.setAttribute('aria-pressed', showPts); redraw(); };
+$('spot').onclick = e => { showSpots = !showSpots; e.currentTarget.setAttribute('aria-pressed', showSpots); redraw(); };
 $('zin').onclick = () => zoom(1.6); $('zout').onclick = () => zoom(1 / 1.6);
 $('more').onclick = () => open(!document.querySelector('aside').classList.contains('open'));
 $('q').oninput = list;
@@ -309,9 +345,7 @@ $('loc').onclick = () => {
   if (!navigator.geolocation) return no();
   navigator.geolocation.getCurrentPosition(p => {
     me = [p.coords.longitude, p.coords.latitude];
-    let near = null, d = 1e9;
-    for (const s of data?.stations ?? []) { if (val(s) === null) continue; const h = Math.hypot((s.lon - me[0]) * Math.cos(me[1] * R), s.lat - me[1]); if (h < d) { d = h; near = s; } }
-    go(...me, 170); choose(near);
+    go(...me, 170); choose(nearest({ lon: me[0], lat: me[1] })?.near ?? null);
   }, no, { maximumAge: 6e5, timeout: 1e4 });
 };
 
@@ -340,7 +374,7 @@ async function refresh() {
   try {
     const d = await live().catch(e => { console.warn('気象庁から直接取得できません:', e.message); return json('latest.json', { cache: 'no-store' }); });
     if (d !== data && !(data && Date.parse(d.observedAt) < Date.parse(data.observedAt))) {
-      data = d; sel = sel && d.stations.find(s => s.id === sel.id) || null; store.set('last', d); render();
+      data = d; sel = sel?.spot ? sel : sel && d.stations.find(s => s.id === sel.id) || null; store.set('last', d); render();
     } else status();
   } catch (e) { console.warn(e); if (!data) $('stat').textContent = '積雪データを取得できません。10分後に再試行します'; else status(); }
   busy = false;
