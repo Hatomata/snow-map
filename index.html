@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>積雪マップ</title>
+<meta name="claude:search" content="日本全国の積雪の深さを地図で見るページ。気象庁アメダスの積雪計がある全地点の値を点と数字で示し、地点間を補間した等高線(等深線)と濃淡で広がりを表す。24時間降雪量への切り替え、地点検索、深い順の一覧、現在地の表示ができる。紺色の夜の地図で、雪が深いほど白くなる。snow depth map, contour map of Japan.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a1622">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a1622'/%3E%3Cg fill='none' stroke-width='3'%3E%3Ccircle cx='16' cy='16' r='11' stroke='%233d83c2'/%3E%3Ccircle cx='16' cy='16' r='5' stroke='%23fff'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="preload" href="japan.json" as="fetch" crossorigin>
+<style>
+:root{color-scheme:dark;--sea:#0a1622;--panel:#122334;--line:#2b4157;--ink:#f2f7fb;--sub:#a9bccd;--hot:#ffc24b}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:var(--sea);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;overflow:hidden;display:grid;grid-template:minmax(0,1fr)/340px minmax(0,1fr)}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 14px}
+button[aria-pressed=true]{background:var(--ink);color:#0a1622;border-color:var(--ink);font-weight:600}
+:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+#map{position:relative;grid-area:1/2;overflow:hidden}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+aside{grid-area:1/1;background:var(--panel);display:flex;flex-direction:column;padding:max(18px,env(safe-area-inset-top)) 0 0 env(safe-area-inset-left)}
+header,.find{padding:0 18px}
+h1{font-size:30px;line-height:1.1;margin:0}
+#stat{margin:6px 0 14px;color:var(--sub);font-size:14px}
+#stat.old{color:var(--hot)}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.seg button{padding:0 6px;font-size:15px}
+#q{width:100%;height:44px;margin:12px 0 8px;padding:0 14px;background:var(--sea);border:1px solid var(--line);border-radius:10px}
+#q::placeholder{color:var(--sub)}
+#list{flex:1;overflow-y:auto;overscroll-behavior:contain;margin:0;padding:0 10px max(12px,env(safe-area-inset-bottom));list-style:none}
+#list li{content-visibility:auto;contain-intrinsic-size:auto 44px}
+#list button{width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;background:none;border:0;border-radius:8px;padding:0 8px;text-align:start}
+#list button:hover,#list .on{background:#1d3449}
+#list small{color:var(--sub);font-size:13px;margin-inline-start:8px}
+#list b,#card b{font-variant-numeric:tabular-nums}
+.tools{position:absolute;display:flex;gap:8px;top:max(12px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right))}
+.zoom{flex-direction:column;top:auto;bottom:48px}
+.zoom button{width:44px;padding:0;font-size:22px;line-height:1}
+.zoom svg{display:block;margin:auto}
+#key{position:absolute;left:max(12px,env(safe-area-inset-left));top:max(12px,env(safe-area-inset-top));margin:0;padding:8px 10px;background:#122334e6;border-radius:10px;font-size:13px;line-height:18px}
+#key i{display:inline-block;width:18px;height:18px;margin-inline-end:8px;vertical-align:top}
+#key p{margin:0 0 4px;color:var(--sub)}
+#src{position:absolute;left:0;bottom:0;margin:0;padding:3px 12px;font-size:13px;line-height:18px;color:var(--sub);background:#0a1622d9;border-radius:0 8px 0 0}
+#src a{color:inherit}
+#card{position:absolute;left:50%;top:70px;transform:translateX(-50%);background:var(--ink);color:#0a1622;border-radius:12px;padding:10px 16px;pointer-events:none;white-space:nowrap}
+#card b{font-size:28px;line-height:1.1;display:block}
+#card span{font-size:14px;display:block}
+#more{display:none}
+[hidden]{display:none!important}
+@media(max-width:760px){
+ body{grid-template:minmax(0,1fr) auto/minmax(0,1fr)}
+ #map{grid-area:1/1}
+ aside{grid-area:2/1;max-height:62dvh;padding:12px 0 max(10px,env(safe-area-inset-bottom))}
+ header{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:10px}
+ h1{font-size:22px}#stat{margin:2px 0 10px;grid-area:2/1}#more{display:block;grid-area:1/2/3/3;align-self:start}
+ .seg{grid-column:1/-1}
+ aside:not(.open) .find,aside:not(.open) #list{display:none}
+ #key{padding:6px 8px;line-height:15px}#key i{height:15px;width:14px}
+}
+</style>
+</head>
+<body>
+<main id="map">
+ <canvas id="c" tabindex="0" role="img" aria-label="全国の積雪の地図。値は一覧でも読めます"></canvas>
+ <div class="tools"><button id="iso" aria-pressed="true">等高線</button><button id="pts" aria-pressed="true">地点</button></div>
+ <div class="tools zoom">
+  <button id="loc" aria-label="現在地へ移動"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="5"/><path d="M10 1v4M10 15v4M1 10h4M15 10h4"/></svg></button>
+  <button id="zin" aria-label="拡大">+</button><button id="zout" aria-label="縮小">−</button></div>
+ <div id="key"></div>
+ <div id="card" role="status" hidden></div>
+ <p id="src">出典: <a href="https://www.jma.go.jp/bosai/amedas/">気象庁アメダス</a>、国土地理院 地球地図日本を加工。等高線は地点間の推定</p>
+</main>
+<aside>
+ <header><h1>積雪マップ</h1><p id="stat" role="status">読み込み中</p><button id="more" aria-expanded="false">一覧</button>
+ <div class="seg"><button id="mD" aria-pressed="true">積雪の深さ</button><button id="mS" aria-pressed="false">24時間降雪量</button></div></header>
+ <div class="find"><input id="q" type="search" placeholder="地点名・都道府県で探す" aria-label="地点名・都道府県で探す"></div>
+ <ul id="list"></ul>
+</aside>
+<script src="app.js"></script>
+</body>
+</html>
