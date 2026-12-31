@@ -238,7 +238,7 @@ function zoom(f, a = W / 2, b = H / 2) {
 }
 function go(lon, lat, k = Math.max(view.k, 170)) {   // 低い画面では、推移のカードに隠れないよう中央より下に置く
   resize();
-  view = { k, x: W / 2 - px(lon) * k, y: Math.min(H - 70, Math.max(H / 2, 372)) - py(lat) * k }; redraw();
+  view = { k, x: W / 2 - px(lon) * k, y: Math.min(H - 70, Math.max(H / 2, 412)) - py(lat) * k }; redraw();
 }
 function resize() {
   const w = cv.clientWidth, h = cv.clientHeight; if (!w || !h || w === W && h === H) return;
@@ -311,43 +311,88 @@ function place(s) {                       // 選んだ地点にカードが重�
   $('card').classList.toggle('low', y < h + 90 && H - y > h + 70);
 }
 
-// ---- 過去10日間の推移: 地点別ファイル(3時間分ずつ)を1日4回分読む ----
+// ---- 過去10日間の推移: 地点別ファイル(3時間分ずつ、1日8個)を読む ----
 const blocks = new Map(), HOUR = 36e5, DAY = 24 * HOUR;
 const jst = t => new Date(t + 9 * HOUR).toISOString();
-function block(id, t) {
+function block(id, t, now) {
   const j = jst(t), u = `${JMA}data/point/${id}/${j.slice(0, 10).replace(/-/g, '')}_${j.slice(11, 13)}.json`;
-  if (!blocks.has(u)) {
+  const key = t + 2 * HOUR < now ? u : u + now;   // まだ書き足されるファイルは、観測時刻が進んだら読み直す
+  if (!blocks.has(key)) {
     const p = fetch(u, { signal: AbortSignal.timeout(12000) }).then(async r => {
       if (r.status === 404) return [];    // 気象庁側に無い時間帯は欠測として扱う
       if (!r.ok) throw new Error(r.status + ' ' + u);
-      return Object.entries(await r.json()).filter(([, o]) => o.snow).map(([k, o]) =>
-        [Date.parse(`${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6, 8)}T${k.slice(8, 10)}:${k.slice(10, 12)}+09:00`), good(o.snow)]);
+      return Object.entries(await r.json()).filter(([k]) => k.slice(10, 12) === '00').map(([k, o]) => ({
+        t: Date.parse(`${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6, 8)}T${k.slice(8, 10)}:00+09:00`),
+        snow: good(o.snow), new6: good(o.snow6h), rain1: good(o.precipitation1h), temp: good(o.temp), sun: good(o.sun1h),
+      }));
     });
-    p.catch(() => blocks.delete(u)); blocks.set(u, p);
+    p.catch(() => blocks.delete(key)); blocks.set(key, p);
   }
-  return blocks.get(u);
+  return blocks.get(key);
 }
 async function history10(s) {
   const now = Date.parse(data.observedAt), from = now - 10 * DAY, jobs = [];
-  const first = Math.ceil((from + 9 * HOUR) / (6 * HOUR)) * 6 * HOUR - 9 * HOUR;   // 日本時間の0, 6, 12, 18時
-  for (let t = first; t + 2 * HOUR < now; t += 6 * HOUR) jobs.push(block(s.id, t));
-  const done = await Promise.allSettled(jobs), pts = done.flatMap(d => d.value ?? []).filter(p => p[1] !== null && p[0] < now);
+  // 間引くと最大値を取りこぼすので、全時間を読む
+  for (let t = Math.ceil((from + 9 * HOUR) / (3 * HOUR)) * 3 * HOUR - 9 * HOUR; t <= now; t += 3 * HOUR)
+    jobs.push(block(s.id, t, now));
+  const done = await Promise.allSettled(jobs), obs = done.flatMap(d => d.value ?? []).filter(o => o.t <= now);
+  const pts = obs.filter(o => o.snow !== null && o.t < now).map(o => [o.t, o.snow]);
   if (!pts.length) throw new Error('推移がありません');
   if (s.snowDepthCm !== null) pts.push([now, s.snowDepthCm]);
-  return { pts, from, now };
+  return { pts, from, now, days: weather(obs, from, now) };
 }
+
+// ---- 日ごとの天気の推定: 天気そのものを観測するのは一部の地点だけなので、全地点で降水量、気温、日照から決める ----
+const SKY = { sun: '晴れ', cloud: 'くもり', rain: '雨', snow: '雪', mix: '雪と雨', wet: '雨か雪', dry: '降水なし' };
+function weather(obs, from, now) {
+  const days = [];
+  for (let a = Math.floor((from + 9 * HOUR) / DAY) * DAY - 9 * HOUR; a < now; a += DAY) {
+    const day = obs.filter(o => o.t > a && o.t <= a + DAY);   // 1時間値は、その時刻までの1時間の値
+    let rain = 0, snow = 0, wet = 0, fresh = 0, sun = 0, sunN = 0, n = 0;
+    for (const o of day) {
+      const h = +jst(o.t).slice(11, 13), p = o.rain1;
+      if (p !== null) { n++; if (o.temp === null) wet += p; else if (o.temp <= 2) snow += p; else rain += p; }   // 2℃は天気の観測値がある97地点と比べて決めた境
+      if (h % 6 === 0) fresh += o.new6 ?? 0;                  // 6時間ごとの降雪の深さ
+      if (h >= 8 && h <= 14 && o.sun !== null) { sun += o.sun; sunN++; }
+    }
+    const all = rain + snow + wet;
+    let k = null;
+    if (fresh >= 1 && rain >= 1 && rain >= all * .25) k = 'mix';
+    else if (fresh >= 1) k = 'snow';
+    else if (all >= .5) k = wet > all / 2 ? 'wet' : snow >= all * .75 ? 'snow' : snow > all * .25 ? 'mix' : 'rain';
+    else if (sunN >= 3) k = sun / sunN >= .4 ? 'sun' : 'cloud';
+    else if (n >= 4) k = 'dry';
+    days.push({ a, k });
+  }
+  return days;
+}
+const DROP = 'M0-5C3-1 4 1 4 2.5A4 4 0 0 1-4 2.5C-4 1-3-1 0-5Z';
+const FLAKE = 'M0-7V7M-6-3.5L6 3.5M-6 3.5L6-3.5M-2-6L0-4L2-6M-2 6L0 4L2 6';
+const ICON = {                           // 18px四方、中心が原点。[形, クラス, 位置と大きさ]
+  sun: [['M3.8 0A3.8 3.8 0 1 1-3.8 0A3.8 3.8 0 1 1 3.8 0ZM0-8V-6M0 6V8M-8 0H-6M6 0H8M-5.7-5.7L-4.3-4.3M4.3 4.3L5.7 5.7M-5.7 5.7L-4.3 4.3M4.3-4.3L5.7-5.7', 'w-sun']],
+  cloud: [['M-5 5A3.5 3.5 0 0 1-5-2A5 5 0 0 1 4.5-2.5A3.8 3.8 0 0 1 4.5 5Z', 'w-cloud']],
+  rain: [[DROP, 'w-rain', 'scale(1.15)']], snow: [[FLAKE, 'w-snow']],
+  mix: [[FLAKE, 'w-snow', 'translate(-4 -2)scale(.72)'], [DROP, 'w-rain', 'translate(6 3)scale(.75)']],
+  wet: [[FLAKE, 'w-snow', 'translate(-4 -2)scale(.72)'], [DROP, 'w-rain', 'translate(6 3)scale(.75)']],
+  dry: [['M-4 0H4', 'w-cloud']],
+};
 const md = t => { const j = jst(t); return +j.slice(5, 7) + '/' + +j.slice(8, 10); };
-function chart(box, { pts, from, now }) {
-  const w = 288, h = 124, L = 30, T = 10, B = 104, Rt = w - 8, NS = 'http://www.w3.org/2000/svg';
+function chart(box, { pts, from, now, days }) {
+  const w = 288, h = 146, L = 30, T = 10, B = 104, Rt = w - 8, NS = 'http://www.w3.org/2000/svg';
   const top = pts.reduce((m, p) => p[1] >= m[1] ? p : m), last = pts[pts.length - 1];
   const step = [5, 10, 20, 25, 50, 100, 200].find(v => v * 2 >= top[1]) ?? 400, max = step * 2;
   const X = t => L + (t - from) / (now - from) * (Rt - L), Y = v => B - v / max * (B - T);
   const svg = document.createElementNS(NS, 'svg'), add = (tag, at, t) => { const e = document.createElementNS(NS, tag); for (const k in at) e.setAttribute(k, at[k]); if (t != null) e.textContent = t; svg.append(e); return e; };
   svg.setAttribute('viewBox', `0 0 ${w} ${h}`); svg.setAttribute('role', 'img');
   for (const v of [0, step, max]) { add('line', { x1: L, x2: Rt, y1: Y(v), y2: Y(v), class: 'grid' }); add('text', { x: L - 6, y: Y(v) + 4, 'text-anchor': 'end' }, v); }
-  for (let t = Math.ceil((from + 9 * HOUR) / DAY) * DAY - 9 * HOUR, i = 0; t <= now; t += DAY, i++) {
+  for (let t = Math.ceil((from + 9 * HOUR) / DAY) * DAY - 9 * HOUR; t <= now; t += DAY) {
     add('line', { x1: X(t), x2: X(t), y1: B, y2: B + 4, class: 'grid' });
-    if (i % 3 === 0 && X(t) < Rt - 8) add('text', { x: X(t), y: h - 4, 'text-anchor': 'middle' }, md(t));
+  }
+  for (const { a, k } of days) {          // 横軸の下: 日付と、その日の天気
+    const l = Math.max(a, from), e = Math.min(a + DAY, now), x = (X(l) + X(e)) / 2;
+    if (X(e) - X(l) < 18) continue;       // 端の数時間だけの日は省く
+    add('text', { x, y: B + 17, 'text-anchor': 'middle' }, +jst(a).slice(8, 10));
+    for (const [d, c, f] of ICON[k] ?? []) add('path', { d, class: c, transform: `translate(${x} ${B + 32})` + (f ?? '') });
   }
   const runs = [];                        // 12時間を超えて値がない所は線を切る
   pts.forEach((p, i) => { if (!i || p[0] - pts[i - 1][0] > 12 * HOUR) runs.push([]); runs.at(-1).push(p); });
@@ -358,16 +403,18 @@ function chart(box, { pts, from, now }) {
   const rule = add('line', { y1: T, y2: B, class: 'rule' }), dot = add('circle', { r: 4, class: 'dot' }), cap = document.createElement('span');
   const diff = last[1] - pts[0][1];
   const sum = top[1] === 0 ? 'この10日間は積雪なし' : `${md(pts[0][0])}から${diff > 0 ? '+' : diff < 0 ? '−' : '±'}${Math.abs(diff)} cm、最大 ${top[1]} cm(${md(top[0])})`;
-  svg.setAttribute('aria-label', '過去10日間の積雪の深さ。' + sum);
+  svg.setAttribute('aria-label', '過去10日間の積雪の深さ。' + sum + '。天気の推定: ' + days.filter(d => d.k).map(d => md(d.a) + SKY[d.k]).join('、'));
+  const sky = t => { const k = days.find(d => t >= d.a && t < d.a + DAY)?.k; return k ? `、この日は${SKY[k]}` : ''; };
   const show = p => {
     const q = p ?? last; dot.setAttribute('cx', X(q[0])); dot.setAttribute('cy', Y(q[1]));
     rule.setAttribute('x1', X(q[0])); rule.setAttribute('x2', X(q[0])); rule.style.display = p ? '' : 'none';
-    cap.textContent = p ? `${md(p[0])} ${+jst(p[0]).slice(11, 13)}時 ${p[1]} cm` : sum;
+    cap.textContent = p ? `${md(p[0])} ${+jst(p[0]).slice(11, 13)}時 ${p[1]} cm${sky(p[0])}` : sum;
   };
   const scrub = e => { const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * w; show(pts.reduce((m, p) => Math.abs(X(p[0]) - x) < Math.abs(X(m[0]) - x) ? p : m)); };
   svg.onpointerdown = svg.onpointermove = scrub; svg.onpointerleave = e => { if (e.pointerType === 'mouse') show(null); };
   const head = document.createElement('span'); head.textContent = '積雪の深さ、過去10日間(cm)';
-  show(null); box.replaceChildren(head, svg, cap);
+  const note = document.createElement('span'); note.className = 'note'; note.textContent = '天気は降水量・気温・日照からの推定';
+  show(null); box.replaceChildren(head, svg, cap, note);
 }
 function choose(s) { sel = s; card(s); for (const e of $('list').children) e.firstChild.classList.toggle('on', !!s && e.dataset.id === s.id); redraw(); }
 
