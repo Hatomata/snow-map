@@ -236,14 +236,18 @@ function zoom(f, a = W / 2, b = H / 2) {
   const k = Math.max(12, Math.min(900, view.k * f)); f = k / view.k;
   view = { k, x: a - (a - view.x) * f, y: b - (b - view.y) * f }; redraw();
 }
-function go(lon, lat, k = Math.max(view.k, 170)) { view = { k, x: W / 2 - px(lon) * k, y: H / 2 - py(lat) * k }; redraw(); }
-new ResizeObserver(() => {
-  const w = cv.clientWidth, h = cv.clientHeight; if (!w || !h) return;
+function go(lon, lat, k = Math.max(view.k, 170)) {   // 低い画面では、推移のカードに隠れないよう中央より下に置く
+  resize();
+  view = { k, x: W / 2 - px(lon) * k, y: Math.min(H - 70, Math.max(H / 2, 372)) - py(lat) * k }; redraw();
+}
+function resize() {
+  const w = cv.clientWidth, h = cv.clientHeight; if (!w || !h || w === W && h === H) return;
   const c = view && [(W / 2 - view.x) / view.k, (H / 2 - view.y) / view.k];
   W = w; H = h; dpr = Math.min(devicePixelRatio || 1, 2.5); cv.width = W * dpr; cv.height = H * dpr;
   if (c) { view.x = W / 2 - c[0] * view.k; view.y = H / 2 - c[1] * view.k; } else fit();
   draw();
-}).observe(cv);
+}
+new ResizeObserver(resize).observe(cv);
 
 // ---- 操作 ----
 const touch = new Map(); let moved = 0;
@@ -251,7 +255,7 @@ const xy = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.le
 cv.addEventListener('pointerdown', e => { cv.setPointerCapture(e.pointerId); if (!touch.size) moved = 0; touch.set(e.pointerId, xy(e)); });
 cv.addEventListener('pointermove', e => {
   const p = xy(e), old = touch.get(e.pointerId);
-  if (!old) { if (e.pointerType === 'mouse') { const s = pick(...p); cv.style.cursor = s ? 'pointer' : ''; card(s || sel); } return; }
+  if (!old) { if (e.pointerType === 'mouse') { const s = pick(...p); cv.style.cursor = s ? 'pointer' : ''; if (!sel) card(s); } return; }
   if (touch.size === 1) { view.x += p[0] - old[0]; view.y += p[1] - old[1]; moved += Math.hypot(p[0] - old[0], p[1] - old[1]); redraw(); }
   else {
     const q = [...touch].find(([id]) => id !== e.pointerId)[1];
@@ -286,14 +290,84 @@ function nearest(p) {                    // 値のある最寄りの観測点と
 function card(s) {
   const c = $('card'); c.hidden = !s; if (!s) return;
   const b = document.createElement('b'), n = document.createElement('span'), m = document.createElement('span');
+  let at = s;                             // 推移を出す観測点。駅なら最寄りの観測点
   if (s.spot) {
-    const q = nearest(s); b.textContent = s.name; n.textContent = q ? q.note : ''; m.textContent = q ? $(metric === 'snowDepthCm' ? 'mD' : 'mS').textContent + ' ' + text(val(q.near)) : '';
-    return c.replaceChildren(b, n, m);
+    const q = nearest(s); at = q?.near; b.textContent = s.name; n.textContent = q ? q.note : '';
+    m.textContent = q ? $(metric === 'snowDepthCm' ? 'mD' : 'mS').textContent + ' ' + text(val(q.near)) : '';
+  } else {
+    const o = metric === 'snowDepthCm' ? 'snow24hCm' : 'snowDepthCm';
+    b.textContent = text(val(s)); n.textContent = `${s.name}(${s.pref})`;
+    m.textContent = s[o] == null ? '' : (o === 'snow24hCm' ? '24時間降雪量 ' : '積雪の深さ ') + s[o] + ' cm';
   }
-  b.textContent = text(val(s)); n.textContent = `${s.name}(${s.pref})`;
-  const o = metric === 'snowDepthCm' ? 'snow24hCm' : 'snowDepthCm';
-  m.textContent = s[o] == null ? '' : (o === 'snow24hCm' ? '24時間降雪量 ' : '積雪の深さ ') + s[o] + ' cm';
   c.replaceChildren(b, n, m);
+  if (s === sel && at) {                  // マウスを重ねただけでは通信しない
+    const box = document.createElement('div'); box.className = 'hist'; box.textContent = '過去10日間の推移を読み込み中';
+    c.append(box); place(s);
+    history10(at).then(p => { if (box.isConnected) chart(box, p); }, () => { box.textContent = '過去10日間の推移を取得できませんでした'; });
+  } else c.classList.remove('low');
+}
+function place(s) {                       // 選んだ地点にカードが重なるなら下側に出す
+  const y = py(s.lat) * view.k + view.y, h = $('card').offsetHeight;
+  $('card').classList.toggle('low', y < h + 90 && H - y > h + 70);
+}
+
+// ---- 過去10日間の推移: 地点別ファイル(3時間分ずつ)を1日4回分読む ----
+const blocks = new Map(), HOUR = 36e5, DAY = 24 * HOUR;
+const jst = t => new Date(t + 9 * HOUR).toISOString();
+function block(id, t) {
+  const j = jst(t), u = `${JMA}data/point/${id}/${j.slice(0, 10).replace(/-/g, '')}_${j.slice(11, 13)}.json`;
+  if (!blocks.has(u)) {
+    const p = fetch(u, { signal: AbortSignal.timeout(12000) }).then(async r => {
+      if (r.status === 404) return [];    // 気象庁側に無い時間帯は欠測として扱う
+      if (!r.ok) throw new Error(r.status + ' ' + u);
+      return Object.entries(await r.json()).filter(([, o]) => o.snow).map(([k, o]) =>
+        [Date.parse(`${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6, 8)}T${k.slice(8, 10)}:${k.slice(10, 12)}+09:00`), good(o.snow)]);
+    });
+    p.catch(() => blocks.delete(u)); blocks.set(u, p);
+  }
+  return blocks.get(u);
+}
+async function history10(s) {
+  const now = Date.parse(data.observedAt), from = now - 10 * DAY, jobs = [];
+  const first = Math.ceil((from + 9 * HOUR) / (6 * HOUR)) * 6 * HOUR - 9 * HOUR;   // 日本時間の0, 6, 12, 18時
+  for (let t = first; t + 2 * HOUR < now; t += 6 * HOUR) jobs.push(block(s.id, t));
+  const done = await Promise.allSettled(jobs), pts = done.flatMap(d => d.value ?? []).filter(p => p[1] !== null && p[0] < now);
+  if (!pts.length) throw new Error('推移がありません');
+  if (s.snowDepthCm !== null) pts.push([now, s.snowDepthCm]);
+  return { pts, from, now };
+}
+const md = t => { const j = jst(t); return +j.slice(5, 7) + '/' + +j.slice(8, 10); };
+function chart(box, { pts, from, now }) {
+  const w = 288, h = 124, L = 30, T = 10, B = 104, Rt = w - 8, NS = 'http://www.w3.org/2000/svg';
+  const top = pts.reduce((m, p) => p[1] >= m[1] ? p : m), last = pts[pts.length - 1];
+  const step = [5, 10, 20, 25, 50, 100, 200].find(v => v * 2 >= top[1]) ?? 400, max = step * 2;
+  const X = t => L + (t - from) / (now - from) * (Rt - L), Y = v => B - v / max * (B - T);
+  const svg = document.createElementNS(NS, 'svg'), add = (tag, at, t) => { const e = document.createElementNS(NS, tag); for (const k in at) e.setAttribute(k, at[k]); if (t != null) e.textContent = t; svg.append(e); return e; };
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`); svg.setAttribute('role', 'img');
+  for (const v of [0, step, max]) { add('line', { x1: L, x2: Rt, y1: Y(v), y2: Y(v), class: 'grid' }); add('text', { x: L - 6, y: Y(v) + 4, 'text-anchor': 'end' }, v); }
+  for (let t = Math.ceil((from + 9 * HOUR) / DAY) * DAY - 9 * HOUR, i = 0; t <= now; t += DAY, i++) {
+    add('line', { x1: X(t), x2: X(t), y1: B, y2: B + 4, class: 'grid' });
+    if (i % 3 === 0 && X(t) < Rt - 8) add('text', { x: X(t), y: h - 4, 'text-anchor': 'middle' }, md(t));
+  }
+  const runs = [];                        // 12時間を超えて値がない所は線を切る
+  pts.forEach((p, i) => { if (!i || p[0] - pts[i - 1][0] > 12 * HOUR) runs.push([]); runs.at(-1).push(p); });
+  for (const q of runs) {
+    const d = q.map(p => X(p[0]).toFixed(1) + ' ' + Y(p[1]).toFixed(1)).join('L');
+    add('path', { d: `M${X(q[0][0])} ${B}L${d}L${X(q.at(-1)[0])} ${B}Z`, class: 'area' }); add('path', { d: 'M' + d, class: 'line' });
+  }
+  const rule = add('line', { y1: T, y2: B, class: 'rule' }), dot = add('circle', { r: 4, class: 'dot' }), cap = document.createElement('span');
+  const diff = last[1] - pts[0][1];
+  const sum = top[1] === 0 ? 'この10日間は積雪なし' : `${md(pts[0][0])}から${diff > 0 ? '+' : diff < 0 ? '−' : '±'}${Math.abs(diff)} cm、最大 ${top[1]} cm(${md(top[0])})`;
+  svg.setAttribute('aria-label', '過去10日間の積雪の深さ。' + sum);
+  const show = p => {
+    const q = p ?? last; dot.setAttribute('cx', X(q[0])); dot.setAttribute('cy', Y(q[1]));
+    rule.setAttribute('x1', X(q[0])); rule.setAttribute('x2', X(q[0])); rule.style.display = p ? '' : 'none';
+    cap.textContent = p ? `${md(p[0])} ${+jst(p[0]).slice(11, 13)}時 ${p[1]} cm` : sum;
+  };
+  const scrub = e => { const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * w; show(pts.reduce((m, p) => Math.abs(X(p[0]) - x) < Math.abs(X(m[0]) - x) ? p : m)); };
+  svg.onpointerdown = svg.onpointermove = scrub; svg.onpointerleave = e => { if (e.pointerType === 'mouse') show(null); };
+  const head = document.createElement('span'); head.textContent = '積雪の深さ、過去10日間(cm)';
+  show(null); box.replaceChildren(head, svg, cap);
 }
 function choose(s) { sel = s; card(s); for (const e of $('list').children) e.firstChild.classList.toggle('on', !!s && e.dataset.id === s.id); redraw(); }
 
